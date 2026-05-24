@@ -1,9 +1,7 @@
 import os
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from scipy.ndimage import distance_transform_edt
 from dataset import HoleFillingDataset
 from model import HoleFillingUNet, split_output
 
@@ -33,61 +31,6 @@ LAMBDA_ALPHA = 2.0
 LAMBDA_RENDER = 0.5
 RENDER_PROXY_WEIGHT = 0.35
 RENDER_FINAL_WEIGHT = 0.65
-ALPHA_ONLY_EPOCHS = 20
-
-# Edge-aware loss weight parameters
-EDGE_SCALE = 10.0       # 边界处的最大权重
-EDGE_DECAY_EXP = 2.0   # 衰减指数（非线性控制，越大边界处越突出）
-
-
-def compute_sdf_weight(gt_alpha):
-    """
-    计算基于 SDF 的权重图（PyTorch 版本）。
-
-    1. 检测边界（Sobel）
-    2. 计算 SDF（到边界的距离）
-    3. 全图归一化：[0, max_dist] → [0, 1]
-    4. 非线性反幂映射：weight = EDGE_SCALE × (1 - normalized_dist)^decay_exp
-
-    Args:
-        gt_alpha: GT alpha tensor [B, 1, H, W]
-
-    Returns:
-        weight: [B, 1, H, W] 权重图，边界处权重高，向内/向外递减
-    """
-    device, dtype = gt_alpha.device, gt_alpha.dtype
-
-    # 1. Sobel 边缘检测
-    sobel_x = torch.tensor(
-        [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]],
-        device=device, dtype=dtype,
-    ).view(1, 1, 3, 3)
-
-    sobel_y = torch.tensor(
-        [[-1, -2, -1], [0, 0, 0], [1, 2, 1]],
-        device=device, dtype=dtype,
-    ).view(1, 1, 3, 3)
-
-    grad_x = F.conv2d(gt_alpha, sobel_x, padding=1)
-    grad_y = F.conv2d(gt_alpha, sobel_y, padding=1)
-    grad_magnitude = torch.sqrt(grad_x * grad_x + grad_y * grad_y + 1e-8)
-
-    # 2. 边界 mask
-    boundary = (grad_magnitude > 0.1).float()
-
-    # 3. 距离变换（转回 CPU 用 scipy）
-    boundary_np = boundary.squeeze(1).cpu().numpy()
-    dist_np = distance_transform_edt(1 - boundary_np)
-
-    # 4. 归一化 + 非线性反幂映射
-    max_dist = max(dist_np.max(), 1e-8)
-    normalized_dist = dist_np / max_dist
-    weight_np = EDGE_SCALE * np.power(1.0 - normalized_dist, EDGE_DECAY_EXP)
-
-    # 5. 转回 PyTorch
-    weight = torch.from_numpy(weight_np).to(device).unsqueeze(1)
-
-    return weight
 
 
 def tonemap_tensor(x):
@@ -106,19 +49,6 @@ def get_material_properties(matid):
     roughness = torch.clamp(0.18 + 0.72 * (1.0 - matid), 0.08, 0.95)
     metallic = torch.clamp(0.05 + 0.90 * matid, 0.0, 1.0)
     return base, roughness, metallic
-
-
-def apply_alpha_mask(parts, alpha_mask):
-    return {
-        'depth': parts['depth'] * alpha_mask,
-        'normal': parts['normal'] * alpha_mask,
-        'uv': parts['uv'] * alpha_mask,
-        'matid': parts['matid'] * alpha_mask,
-        'alpha_logits': parts['alpha_logits'],
-        'alpha_prob': parts['alpha_prob'],
-        'alpha_hard': alpha_mask,
-        'alpha': alpha_mask,
-    }
 
 
 def render_from_gbuffer(parts, view_dir):
@@ -179,72 +109,45 @@ def render_from_gbuffer(parts, view_dir):
     return tonemap_tensor(color)
 
 
-def compute_loss(pred, gt, gt_final, view_dir, alpha_only=False):
+def compute_loss(pred, gt, gt_final, view_dir):
     parts = split_output(pred)
     gt_alpha = gt[:, 7:8]
+
+    mask = gt_alpha
     eps = 1e-6
     zero = pred.new_tensor(0.0)
 
-    sdf_weight = compute_sdf_weight(gt_alpha)
-
-    l_alpha = (F.binary_cross_entropy_with_logits(parts['alpha_logits'], gt_alpha, reduction='none') * sdf_weight).sum() / (sdf_weight.sum() + eps)
-
-    if alpha_only:
-        total = LAMBDA_ALPHA * l_alpha
-        return total, dict(
-            depth=0.0,
-            normal=0.0,
-            uv=0.0,
-            matid=0.0,
-            alpha=l_alpha.item(),
-            render=0.0,
-            render_proxy=0.0,
-            render_final=0.0,
-            w_depth=0.0,
-            w_normal=0.0,
-            w_uv=0.0,
-            w_matid=0.0,
-            w_alpha=(LAMBDA_ALPHA * l_alpha).item(),
-            w_render=0.0,
-        )
-
-    masked_parts = apply_alpha_mask(parts, parts['alpha_hard'])
-    gt_depth = gt[:, 0:1]
-    gt_normal = gt[:, 1:4]
-    gt_uv = gt[:, 4:6]
-    gt_matid = gt[:, 6:7]
-
-    l_depth = (torch.abs(masked_parts['depth'] - gt_depth) * sdf_weight).sum() / (sdf_weight.sum() + eps)
+    l_depth = (torch.abs(parts['depth'] - gt[:, 0:1]) * mask).sum() / (mask.sum() + eps)
 
     if LAMBDA_NORMAL != 0.0:
-        pred_normal = F.normalize(masked_parts['normal'] + (1.0 - gt_alpha), dim=1, eps=1e-4)
-        gt_normal_unit = F.normalize(gt_normal + (1.0 - gt_alpha), dim=1, eps=1e-4)
-        cos = (pred_normal * gt_normal_unit).sum(dim=1, keepdim=True).clamp(-1, 1)
-        l_normal = ((1.0 - cos) * sdf_weight).sum() / (sdf_weight.sum() + eps)
+        cos = (parts['normal'] * gt[:, 1:4]).sum(dim=1, keepdim=True).clamp(-1, 1)
+        l_normal = ((1.0 - cos) * mask).sum() / (mask.sum() + eps)
     else:
         l_normal = zero
 
-    l_uv = (torch.abs(masked_parts['uv'] - gt_uv) * sdf_weight).sum() / (sdf_weight.sum() + eps)
-    l_matid = (torch.abs(masked_parts['matid'] - gt_matid) * sdf_weight).sum() / (sdf_weight.sum() + eps)
+    l_uv = (torch.abs(parts['uv'] - gt[:, 4:6]) * mask).sum() / (mask.sum() + eps)
+    l_matid = (torch.abs(parts['matid'] - gt[:, 6:7]) * mask).sum() / (mask.sum() + eps)
+    l_alpha = F.binary_cross_entropy(parts['alpha'], gt_alpha)
 
     l_render_proxy = zero
     l_render_final = zero
     l_render = zero
     if LAMBDA_RENDER != 0.0:
         gt_parts = {
-            'depth': gt_depth,
-            'normal': F.normalize(gt_normal + (1.0 - gt_alpha), dim=1, eps=1e-4),
-            'uv': gt_uv,
-            'matid': gt_matid,
+            'depth': gt[:, 0:1],
+            'normal': F.normalize(gt[:, 1:4], dim=1, eps=1e-4),
+            'uv': gt[:, 4:6],
+            'matid': gt[:, 6:7],
             'alpha': gt_alpha,
         }
 
-        pred_render = render_from_gbuffer(masked_parts, view_dir)
+        pred_render = render_from_gbuffer(parts, view_dir)
         gt_render_proxy = render_from_gbuffer(gt_parts, view_dir)
         gt_render_target = tonemap_tensor(gt_final)
 
-        l_render_proxy = (torch.abs(pred_render - gt_render_proxy) * sdf_weight).sum() / (sdf_weight.sum() + eps)
-        l_render_final = (torch.abs(pred_render - gt_render_target) * sdf_weight).sum() / (sdf_weight.sum() + eps)
+        render_mask = gt_alpha.expand_as(pred_render)
+        l_render_proxy = (torch.abs(pred_render - gt_render_proxy) * render_mask).sum() / (render_mask.sum() + eps)
+        l_render_final = (torch.abs(pred_render - gt_render_target) * render_mask).sum() / (render_mask.sum() + eps)
         l_render = RENDER_PROXY_WEIGHT * l_render_proxy + RENDER_FINAL_WEIGHT * l_render_final
 
     total = (
@@ -275,17 +178,13 @@ def compute_loss(pred, gt, gt_final, view_dir, alpha_only=False):
 
 
 def train():
-    DATASET_ROOT = r'E:/ocr/datasetSun'
-    GT_FINAL_ROOT = r'E:/ocr/outputSun/Predicted_final/GT'
-    SAVE_DIR = r'E:/ocr/outputSun/checkpoints_unet_renderloss_alphaonly'
+    DATASET_ROOT = r'E:/ocr/datasetSun_Pepele'
+    GT_FINAL_ROOT = r'E:/ocr/outputSun/Predicted_final_Pepele/GT'
+    SAVE_DIR = r'E:/ocr/outputSun/checkpoints_unet_renderloss_Pepele'
     os.makedirs(SAVE_DIR, exist_ok=True)
 
-    # 继续训练的设置
-    RESUME_FROM_EPOCH = None  # 设置为 None 表示从头训练，设置为数字表示从该 epoch 继续
-    EXTEND_EPOCHS = 200     # 继续训练的总轮数
-
     cam_params = dict(view_dir=[0.0, 0.0, -1.0], near=0.01, far=100.0)
-    PATCH, STRIDE, BATCH, EPOCHS, LR = 384, 128, 2, EXTEND_EPOCHS, 5e-5
+    PATCH, STRIDE, BATCH, EPOCHS, LR = 384, 128, 2, 50, 5e-5
     DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('Device:', DEVICE)
     print('torch version:', torch.__version__)
@@ -293,8 +192,6 @@ def train():
     print('Loss weights: depth={} normal={} uv={} matid={} alpha={} render={}'.format(
         LAMBDA_DEPTH, LAMBDA_NORMAL, LAMBDA_UV, LAMBDA_MATID, LAMBDA_ALPHA, LAMBDA_RENDER))
     print('Render mix: proxy={} final={}'.format(RENDER_PROXY_WEIGHT, RENDER_FINAL_WEIGHT))
-    print('Alpha-only warmup epochs:', ALPHA_ONLY_EPOCHS)
-    print('SDF loss weight: EDGE_SCALE={} DECAY_EXP={}'.format(EDGE_SCALE, EDGE_DECAY_EXP))
 
     full_ds = HoleFillingDataset(DATASET_ROOT, cam_params, patch_size=PATCH, stride=STRIDE,
                                  gt_final_root=GT_FINAL_ROOT)
@@ -330,18 +227,6 @@ def train():
     opt = torch.optim.Adam(model.parameters(), lr=LR)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
 
-    start_epoch = 1
-    if RESUME_FROM_EPOCH is not None:
-        ckpt_path = os.path.join(SAVE_DIR, 'epoch_{:03d}.pth'.format(RESUME_FROM_EPOCH))
-        if os.path.exists(ckpt_path):
-            model.load_state_dict(torch.load(ckpt_path, map_location=DEVICE))
-            for _ in range(RESUME_FROM_EPOCH):
-                sched.step()
-            start_epoch = RESUME_FROM_EPOCH + 1
-            print('Resumed from epoch {}, lr={:.2e}'.format(RESUME_FROM_EPOCH, opt.param_groups[0]['lr']))
-        else:
-            print('WARNING: checkpoint {} not found, starting from scratch'.format(ckpt_path))
-
     def _acc_metrics(sum_dict, m):
         if sum_dict is None:
             sum_dict = {k: 0.0 for k in m}
@@ -352,12 +237,8 @@ def train():
     def _avg_metrics(sum_dict, n_batches):
         return {k: sum_dict[k] / n_batches for k in sum_dict}
 
-    best_alpha = float('inf')
-    best_full = float('inf')
-    for ep in range(start_epoch, EPOCHS + 1):
-        alpha_only = ep <= ALPHA_ONLY_EPOCHS
-        stage_name = 'alpha_only' if alpha_only else 'full_gbuffer'
-
+    best = float('inf')
+    for ep in range(1, EPOCHS + 1):
         model.train()
         tl = 0.0
         tr_sum = None
@@ -367,7 +248,7 @@ def train():
             gt_final = gt_final.to(DEVICE).contiguous()
             opt.zero_grad()
             pred = model(inp)
-            loss, m = compute_loss(pred, gt, gt_final, cam_params['view_dir'], alpha_only=alpha_only)
+            loss, m = compute_loss(pred, gt, gt_final, cam_params['view_dir'])
             loss.backward()
             opt.step()
             tl += loss.item()
@@ -384,14 +265,14 @@ def train():
                 gt = gt.to(DEVICE).contiguous()
                 gt_final = gt_final.to(DEVICE).contiguous()
                 pred = model(inp)
-                loss, m = compute_loss(pred, gt, gt_final, cam_params['view_dir'], alpha_only=alpha_only)
+                loss, m = compute_loss(pred, gt, gt_final, cam_params['view_dir'])
                 vl += loss.item()
                 va_sum = _acc_metrics(va_sum, m)
         vl /= len(va_dl)
         va_avg = _avg_metrics(va_sum, len(va_dl))
         sched.step()
 
-        print('Epoch', ep, 'stage', stage_name, 'train_total', round(tl, 6), 'val_total', round(vl, 6))
+        print('Epoch', ep, 'train_total', round(tl, 6), 'val_total', round(vl, 6))
         print('  [train] raw: depth={:.6f} normal={:.6f} uv={:.6f} matid={:.6f} alpha={:.6f} render={:.6f} (proxy={:.6f}, final={:.6f})'.format(
             tr_avg['depth'], tr_avg['normal'], tr_avg['uv'], tr_avg['matid'], tr_avg['alpha'],
             tr_avg['render'], tr_avg['render_proxy'], tr_avg['render_final']))
@@ -411,18 +292,10 @@ def train():
 
         if ep % 5 == 0:
             torch.save(model.state_dict(), os.path.join(SAVE_DIR, 'epoch_{:03d}.pth'.format(ep)))
-
-        if alpha_only:
-            if vl < best_alpha:
-                best_alpha = vl
-                torch.save(model.state_dict(), os.path.join(SAVE_DIR, 'best_alpha.pth'))
-                print('  -> best alpha saved val', round(best_alpha, 4))
-        else:
-            if vl < best_full:
-                best_full = vl
-                torch.save(model.state_dict(), os.path.join(SAVE_DIR, 'best.pth'))
-                torch.save(model.state_dict(), os.path.join(SAVE_DIR, 'best_full.pth'))
-                print('  -> best full saved val', round(best_full, 4))
+        if vl < best:
+            best = vl
+            torch.save(model.state_dict(), os.path.join(SAVE_DIR, 'best.pth'))
+            print('  -> best saved val', round(best, 4))
 
 
 if __name__ == '__main__':
